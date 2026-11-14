@@ -430,7 +430,9 @@ mod vec {
             W: Write,
         {
             let mut total = 0;
-            total += (self.len() as u64).encode(writer)?;
+            let len = u16::try_from(self.len())
+                .map_err(|_| crate::Error::LengthOverflow(self.len()))?;
+            total += len.encode(writer)?;
             for item in self {
                 total += item.encode(writer)?;
             }
@@ -443,7 +445,7 @@ mod vec {
         where
             R: Read,
         {
-            let len = u64::decode(reader)? as usize;
+            let len = u16::decode(reader)? as usize;
             let mut vec = Vec::with_capacity(len);
             for _ in 0..len {
                 vec.push(T::decode(reader)?);

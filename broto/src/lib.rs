@@ -44,6 +44,10 @@ pub enum Error {
     #[error("Invalid discriminant '{0}'")]
     InvalidDiscriminant(u8),
 
+    /// Encoding a `Vec<T>` with more than `u16::MAX` elements returns `Error::LengthOverflow(len)`.
+    #[error("Length '{0}' exceeds u16::MAX")]
+    LengthOverflow(usize),
+
     /// IO errors are returned as `Error::IO(std::io::Error)`.
     #[error("IO '{0}'")]
     IO(#[from] std::io::Error),

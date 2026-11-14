@@ -24,7 +24,7 @@ f64
 String
 Option<T>
 std::result::Result<T, E>
-Vec<T>
+Vec<T> (length prefixed as `u16`; encoding more than `u16::MAX` elements returns `Error::LengthOverflow`)
 ```
 
 As long as your `struct` and `enum` already use these type then no additional work is required. Otherwise you will need to add a custom implementation for `Encode` & `Decode` for everything to work.

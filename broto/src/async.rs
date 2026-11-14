@@ -426,7 +426,9 @@ mod vec {
             W: AsyncWrite + Unpin,
         {
             let mut total = 0;
-            total += (self.len() as u64).encode(writer).await?;
+            let len = u16::try_from(self.len())
+                .map_err(|_| crate::Error::LengthOverflow(self.len()))?;
+            total += len.encode(writer).await?;
             for item in self {
                 total += item.encode(writer).await?;
             }
@@ -439,7 +441,7 @@ mod vec {
         where
             R: AsyncRead + Unpin,
         {
-            let len = u64::decode(reader).await? as usize;
+            let len = u16::decode(reader).await? as usize;
             let mut vec = Vec::with_capacity(len);
             for _ in 0..len {
                 vec.push(T::decode(reader).await?);
