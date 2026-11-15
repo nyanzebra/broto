@@ -21,13 +21,28 @@ i128
 isize
 f32
 f64
+bool (encoded as one byte: `0` or `1`; anything else decodes to `Error::InvalidBool`)
 String
 Option<T>
 std::result::Result<T, E>
+[T; N] (any `N`; elements back to back, no length prefix)
 Vec<T> (length prefixed as `u16`; encoding more than `u16::MAX` elements returns `Error::LengthOverflow`)
 ```
 
 As long as your `struct` and `enum` already use these type then no additional work is required. Otherwise you will need to add a custom implementation for `Encode` & `Decode` for everything to work.
+
+## Bounding a `Vec<T>`
+Mark a `Vec<T>` field with `#[bound(N)]` (`N` fits in a `u16`) to cap its length below `u16::MAX`.
+Encoding more than `N` elements, or decoding a length above `N` (checked before allocating), returns `Error::LengthExceedsBound`.
+The wire format is unchanged.
+
+```rust
+#[derive(broto::Encode, broto::Decode)]
+struct Packet {
+    #[bound(16)]
+    ids: Vec<u32>,
+}
+```
 
 # Examples
 ```rust

@@ -48,6 +48,15 @@ pub enum Error {
     #[error("Length '{0}' exceeds u16::MAX")]
     LengthOverflow(usize),
 
+    /// Decoding a `bool` that is neither `0` nor `1` returns `Error::InvalidBool(value)`.
+    #[error("Invalid bool '{0}'")]
+    InvalidBool(u8),
+
+    /// A `Vec<T>` field marked `#[bound(max)]` had more than `max` elements,
+    /// either when encoding or as the length read while decoding.
+    #[error("Length '{len}' exceeds bound '{max}'")]
+    LengthExceedsBound { len: usize, max: u16 },
+
     /// IO errors are returned as `Error::IO(std::io::Error)`.
     #[error("IO '{0}'")]
     IO(#[from] std::io::Error),

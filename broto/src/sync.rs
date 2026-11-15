@@ -85,6 +85,118 @@ pub trait DecodeExt: BufRead {
 
 impl<R> DecodeExt for R where R: BufRead {}
 
+/// Encodes `items` like `Vec<T>`, failing with [`Error::LengthExceedsBound`]
+/// if there are more than `max`. Used by `#[bound(max)]`.
+#[doc(hidden)]
+pub fn encode_bounded_vec<T, W>(items: &[T], max: u16, writer: &mut W) -> Result<usize>
+where
+    T: Encode,
+    W: Write,
+{
+    if items.len() > max as usize {
+        return Err(crate::Error::LengthExceedsBound {
+            len: items.len(),
+            max,
+        });
+    }
+    let mut total = (items.len() as u16).encode(writer)?;
+    for item in items {
+        total += item.encode(writer)?;
+    }
+    Ok(total)
+}
+
+/// Decodes a `Vec<T>`, rejecting a length above `max` before allocating.
+/// Used by `#[bound(max)]`.
+#[doc(hidden)]
+pub fn decode_bounded_vec<T, R>(reader: &mut R, max: u16) -> Result<Vec<T>>
+where
+    T: Decode,
+    R: Read,
+{
+    let len = u16::decode(reader)?;
+    if len > max {
+        return Err(crate::Error::LengthExceedsBound {
+            len: len as usize,
+            max,
+        });
+    }
+    let mut vec = Vec::with_capacity(len as usize);
+    for _ in 0..len {
+        vec.push(T::decode(reader)?);
+    }
+    Ok(vec)
+}
+
+mod bool_impl {
+    use std::io::{Read, Write};
+
+    use crate::{
+        Error, Result,
+        sync::{Decode, Encode},
+    };
+
+    impl Encode for bool {
+        fn encode<W>(&self, writer: &mut W) -> Result<usize>
+        where
+            W: Write,
+        {
+            (*self as u8).encode(writer)
+        }
+    }
+
+    impl Decode for bool {
+        fn decode<R>(reader: &mut R) -> Result<Self>
+        where
+            R: Read,
+        {
+            match u8::decode(reader)? {
+                0 => Ok(false),
+                1 => Ok(true),
+                other => Err(Error::InvalidBool(other)),
+            }
+        }
+    }
+}
+
+mod array {
+    use std::io::{Read, Write};
+
+    use crate::{
+        Result,
+        sync::{Decode, Encode},
+    };
+
+    /// Arrays have a fixed length, so no length prefix is written.
+    impl<T: Encode, const N: usize> Encode for [T; N] {
+        fn encode<W>(&self, writer: &mut W) -> Result<usize>
+        where
+            W: Write,
+        {
+            let mut total = 0;
+            for item in self {
+                total += item.encode(writer)?;
+            }
+            Ok(total)
+        }
+    }
+
+    impl<T: Decode, const N: usize> Decode for [T; N] {
+        fn decode<R>(reader: &mut R) -> Result<Self>
+        where
+            R: Read,
+        {
+            let mut items = Vec::with_capacity(N);
+            for _ in 0..N {
+                items.push(T::decode(reader)?);
+            }
+            Ok(items
+                .try_into()
+                .unwrap_or_else(|_| unreachable!("exactly N items were decoded")))
+        }
+    }
+}
+
 mod unit {
 
     use std::io::{Read, Write};
@@ -430,8 +542,8 @@ mod vec {
             W: Write,
         {
             let mut total = 0;
-            let len = u16::try_from(self.len())
-                .map_err(|_| crate::Error::LengthOverflow(self.len()))?;
+            let len =
+                u16::try_from(self.len()).map_err(|_| crate::Error::LengthOverflow(self.len()))?;
             total += len.encode(writer)?;
             for item in self {
                 total += item.encode(writer)?;
@@ -452,5 +564,114 @@ mod vec {
             }
             Ok(vec)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Decode, Encode};
+    use crate::Error;
+
+    #[derive(Debug, PartialEq, Encode, Decode)]
+    struct Bounded {
+        flag: bool,
+        #[bound(2)]
+        items: Vec<u8>,
+    }
+
+    #[derive(Debug, PartialEq, Encode, Decode)]
+    enum BoundedEnum {
+        Batch(#[bound(1)] Vec<bool>),
+    }
+
+    #[test]
+    fn bool_roundtrip() {
+        let mut buf = Vec::new();
+        true.encode(&mut buf).unwrap();
+        false.encode(&mut buf).unwrap();
+        assert_eq!(buf, [1, 0]);
+        let mut r = &buf[..];
+        assert!(bool::decode(&mut r).unwrap());
+        assert!(!bool::decode(&mut r).unwrap());
+    }
+
+    #[test]
+    fn bool_invalid_byte() {
+        assert!(matches!(
+            bool::decode(&mut &[2u8][..]),
+            Err(Error::InvalidBool(2))
+        ));
+    }
+
+    #[test]
+    fn bound_within_roundtrips() {
+        let msg = Bounded {
+            flag: true,
+            items: vec![1, 2],
+        };
+        let mut buf = Vec::new();
+        msg.encode(&mut buf).unwrap();
+        assert_eq!(Bounded::decode(&mut &buf[..]).unwrap(), msg);
+    }
+
+    #[test]
+    fn bound_encode_over_fails() {
+        let msg = Bounded {
+            flag: false,
+            items: vec![1, 2, 3],
+        };
+        assert!(matches!(
+            msg.encode(&mut Vec::new()),
+            Err(Error::LengthExceedsBound { len: 3, max: 2 })
+        ));
+    }
+
+    #[test]
+    fn bound_decode_over_fails() {
+        // flag=0, len=3: rejected from the length alone, before any element is read.
+        let wire = [0u8, 0, 3];
+        assert!(matches!(
+            Bounded::decode(&mut &wire[..]),
+            Err(Error::LengthExceedsBound { len: 3, max: 2 })
+        ));
+    }
+
+    #[test]
+    fn bound_on_enum_variant_field() {
+        let ev = BoundedEnum::Batch(vec![true]);
+        let mut buf = Vec::new();
+        ev.encode(&mut buf).unwrap();
+        assert_eq!(BoundedEnum::decode(&mut &buf[..]).unwrap(), ev);
+        assert!(
+            BoundedEnum::Batch(vec![true, false])
+                .encode(&mut Vec::new())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn array_roundtrip_without_length_prefix() {
+        let arr = [1u16, 2, 3];
+        let mut buf = Vec::new();
+        assert_eq!(arr.encode(&mut buf).unwrap(), 6);
+        assert_eq!(buf, [0, 1, 0, 2, 0, 3]);
+        assert_eq!(<[u16; 3]>::decode(&mut &buf[..]).unwrap(), arr);
+    }
+
+    #[test]
+    fn array_large_and_empty() {
+        let big = [7u8; 1000];
+        let mut buf = Vec::new();
+        big.encode(&mut buf).unwrap();
+        assert_eq!(<[u8; 1000]>::decode(&mut &buf[..]).unwrap(), big);
+
+        let empty: [u8; 0] = [];
+        assert_eq!(empty.encode(&mut Vec::new()).unwrap(), 0);
+        assert_eq!(<[u8; 0]>::decode(&mut &[][..]).unwrap(), empty);
+    }
+
+    #[test]
+    fn array_truncated_input_errors() {
+        assert!(<[u32; 2]>::decode(&mut &[0u8; 7][..]).is_err());
     }
 }

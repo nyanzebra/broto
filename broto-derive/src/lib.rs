@@ -8,7 +8,7 @@ compile_error!("broto-derive features `async` and `sync` are mutually exclusive"
 #[cfg(not(any(feature = "async", feature = "sync")))]
 compile_error!("enable exactly one of `broto-derive`'s `sync` or `async` features");
 
-#[proc_macro_derive(Encode, attributes(tag))]
+#[proc_macro_derive(Encode, attributes(tag, bound))]
 pub fn derive_encode(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     let krate = broto_crate();
@@ -21,7 +21,7 @@ pub fn derive_encode(input: TokenStream) -> TokenStream {
     build_encode_impl(&input, &krate, is_async).into()
 }
 
-#[proc_macro_derive(Decode, attributes(tag))]
+#[proc_macro_derive(Decode, attributes(tag, bound))]
 pub fn derive_decode(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     let krate = broto_crate();
@@ -77,6 +77,62 @@ fn check_unique_discriminants(enum_name: &syn::Ident, variants: &[&Variant], dis
                 variant.ident
             );
         }
+    }
+}
+
+/// Reads `#[bound(N)]` off a field if present. Only valid on `Vec<T>` fields,
+/// and `N` must fit in a `u16` (the wire length type). Panics otherwise.
+fn field_bound(field: &syn::Field, fallback: &str) -> Option<u16> {
+    let attr = field.attrs.iter().find(|a| a.path().is_ident("bound"))?;
+    let name = field
+        .ident
+        .as_ref()
+        .map_or_else(|| fallback.to_string(), |i| i.to_string());
+    let is_vec = matches!(&field.ty, syn::Type::Path(p)
+        if p.qself.is_none() && p.path.segments.last().is_some_and(|s| s.ident == "Vec"));
+    if !is_vec {
+        panic!("#[bound(...)] on field '{name}' is only supported on Vec<T> fields");
+    }
+    let lit: syn::LitInt = attr
+        .parse_args()
+        .unwrap_or_else(|e| panic!("invalid #[bound(...)] on field '{name}': {e}"));
+    Some(lit.base10_parse::<u16>().unwrap_or_else(|e| {
+        panic!("#[bound(...)] on field '{name}' must fit in a u16 (0..=65535): {e}")
+    }))
+}
+
+/// Statement encoding `access` (an expression of type `&F`) into `total`.
+fn encode_field_stmt(
+    field: &syn::Field,
+    fallback: &str,
+    access: TokenStream2,
+    krate: &TokenStream2,
+    is_async: bool,
+) -> TokenStream2 {
+    let await_tok = await_tok(is_async);
+    match field_bound(field, fallback) {
+        Some(max) => quote! {
+            total += #krate::encode_bounded_vec(#access, #max, writer)#await_tok?;
+        },
+        None => quote! { total += #krate::Encode::encode(#access, writer)#await_tok?; },
+    }
+}
+
+/// Statement decoding a field into a `let #var` binding.
+fn decode_field_stmt(
+    field: &syn::Field,
+    fallback: &str,
+    var: &syn::Ident,
+    krate: &TokenStream2,
+    is_async: bool,
+) -> TokenStream2 {
+    let await_tok = await_tok(is_async);
+    let ty = &field.ty;
+    match field_bound(field, fallback) {
+        Some(max) => quote! {
+            let #var: #ty = #krate::decode_bounded_vec(reader, #max)#await_tok?;
+        },
+        None => quote! { let #var = <#ty as #krate::Decode>::decode(reader)#await_tok?; },
     }
 }
 
@@ -235,20 +291,11 @@ mod decode {
     use quote::quote;
     use syn::Fields;
 
-    fn await_tok(is_async: bool) -> TokenStream2 {
-        if is_async {
-            quote! { .await }
-        } else {
-            quote! {}
-        }
-    }
-
     pub(crate) fn struct_decode_stmts(
         fields: &Fields,
         krate: &TokenStream2,
         is_async: bool,
     ) -> (Vec<TokenStream2>, TokenStream2) {
-        let await_tok = await_tok(is_async);
         match fields {
             Fields::Named(named) => {
                 let stmts: Vec<_> = named
@@ -256,8 +303,7 @@ mod decode {
                     .iter()
                     .map(|f| {
                         let ident = f.ident.as_ref().unwrap();
-                        let ty = &f.ty;
-                        quote! { let #ident = <#ty as #krate::Decode>::decode(reader)#await_tok?; }
+                        super::decode_field_stmt(f, "", ident, krate, is_async)
                     })
                     .collect();
                 let field_names: Vec<_> = named
@@ -276,8 +322,7 @@ mod decode {
                     .iter()
                     .zip(&vars)
                     .map(|(f, var)| {
-                        let ty = &f.ty;
-                        quote! { let #var = <#ty as #krate::Decode>::decode(reader)#await_tok?; }
+                        super::decode_field_stmt(f, "tuple field", var, krate, is_async)
                     })
                     .collect();
                 (stmts, quote! { ( #(#vars),* ) })
@@ -295,7 +340,6 @@ mod decode {
         krate: &TokenStream2,
         is_async: bool,
     ) -> TokenStream2 {
-        let await_tok = await_tok(is_async);
         match fields {
             Fields::Unit => quote! {
                 #discriminant => Ok(#enum_name::#variant)
@@ -306,8 +350,7 @@ mod decode {
                     .iter()
                     .map(|f| {
                         let ident = f.ident.as_ref().unwrap();
-                        let ty = &f.ty;
-                        quote! { let #ident = <#ty as #krate::Decode>::decode(reader)#await_tok?; }
+                        super::decode_field_stmt(f, "", ident, krate, is_async)
                     })
                     .collect();
                 let bindings: Vec<_> = named
@@ -331,8 +374,7 @@ mod decode {
                     .iter()
                     .zip(&vars)
                     .map(|(f, var)| {
-                        let ty = &f.ty;
-                        quote! { let #var = <#ty as #krate::Decode>::decode(reader)#await_tok?; }
+                        super::decode_field_stmt(f, "tuple field", var, krate, is_async)
                     })
                     .collect();
                 quote! {
@@ -364,23 +406,28 @@ mod encode {
         krate: &TokenStream2,
         is_async: bool,
     ) -> Vec<TokenStream2> {
-        let await_tok = await_tok(is_async);
         match fields {
             Fields::Named(named) => named
                 .named
                 .iter()
                 .map(|f| {
                     let ident = f.ident.as_ref().unwrap();
-                    quote! { total += #krate::Encode::encode(&self.#ident, writer)#await_tok?; }
+                    super::encode_field_stmt(f, "", quote! { &self.#ident }, krate, is_async)
                 })
                 .collect(),
             Fields::Unnamed(unnamed) => unnamed
                 .unnamed
                 .iter()
                 .enumerate()
-                .map(|(i, _)| {
+                .map(|(i, f)| {
                     let idx = syn::Index::from(i);
-                    quote! { total += #krate::Encode::encode(&self.#idx, writer)#await_tok?; }
+                    super::encode_field_stmt(
+                        f,
+                        "tuple field",
+                        quote! { &self.#idx },
+                        krate,
+                        is_async,
+                    )
                 })
                 .collect(),
             Fields::Unit => vec![],
@@ -412,9 +459,10 @@ mod encode {
                     .iter()
                     .map(|f| f.ident.as_ref().unwrap())
                     .collect();
-                let field_stmts = bindings.iter().map(|b| {
-                    quote! { total += #krate::Encode::encode(#b, writer)#await_tok?; }
-                });
+                let field_stmts =
+                    named.named.iter().zip(&bindings).map(|(f, b)| {
+                        super::encode_field_stmt(f, "", quote! { #b }, krate, is_async)
+                    });
                 quote! {
                     #enum_name::#variant { #(#bindings),* } => {
                         #disc_stmt
@@ -426,8 +474,8 @@ mod encode {
                 let vars: Vec<syn::Ident> = (0..unnamed.unnamed.len())
                     .map(|i| syn::Ident::new(&format!("f{i}"), proc_macro2::Span::call_site()))
                     .collect();
-                let field_stmts = vars.iter().map(|v| {
-                    quote! { total += #krate::Encode::encode(#v, writer)#await_tok?; }
+                let field_stmts = unnamed.unnamed.iter().zip(&vars).map(|(f, v)| {
+                    super::encode_field_stmt(f, "tuple field", quote! { #v }, krate, is_async)
                 });
                 quote! {
                     #enum_name::#variant(#(#vars),*) => {
