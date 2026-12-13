@@ -26,22 +26,30 @@ String
 Option<T>
 std::result::Result<T, E>
 [T; N] (any `N`; elements back to back, no length prefix)
-Vec<T> (length prefixed as `u16`; encoding more than `u16::MAX` elements returns `Error::LengthOverflow`)
+Vec<T>, HashMap<K, V>, BTreeMap<K, V>, HashSet<T>, BTreeSet<T> (length prefixed as `u16`; encoding more than `u16::MAX` elements returns `Error::LengthOverflow`)
+broto::Bounded<C, N> (see below)
 ```
 
 As long as your `struct` and `enum` already use these type then no additional work is required. Otherwise you will need to add a custom implementation for `Encode` & `Decode` for everything to work.
 
-## Bounding a `Vec<T>`
-Mark a `Vec<T>` field with `#[bound(N)]` (`N` fits in a `u16`) to cap its length below `u16::MAX`.
+## Bounding a collection
+`broto::Bounded<C, N>` wraps a `Vec<T>`, `String`, `HashMap`, `BTreeMap`, `HashSet` or `BTreeSet` and caps its length at `N` (bytes for a `String`), below `u16::MAX`.
 Encoding more than `N` elements, or decoding a length above `N` (checked before allocating), returns `Error::LengthExceedsBound`.
-The wire format is unchanged.
+The wire format is unchanged. It works anywhere a type can appear (`Option`, `Result`, tuples, enum variants, nested structs).
+`N` is any `usize` const, e.g. `Bounded<Vec<u8>, MAX_TEMPLATE_LEN>`.
+
+It derefs to the inner collection, is built with `TryFrom` (the `BoundExceeded` error carries `max` and `len`) and converts back with `Into`.
 
 ```rust
+const MAX_IDS: usize = 16;
+
 #[derive(broto::Encode, broto::Decode)]
 struct Packet {
-    #[bound(16)]
-    ids: Vec<u32>,
+    ids: broto::Bounded<Vec<u32>, MAX_IDS>,
 }
+
+let packet = Packet { ids: vec![1, 2, 3].try_into()? };
+let ids: Vec<u32> = packet.ids.into();
 ```
 
 # Examples

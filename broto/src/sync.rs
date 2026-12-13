@@ -85,47 +85,44 @@ pub trait DecodeExt: BufRead {
 
 impl<R> DecodeExt for R where R: BufRead {}
 
-/// Encodes `items` like `Vec<T>`, failing with [`Error::LengthExceedsBound`]
-/// if there are more than `max`. Used by `#[bound(max)]`.
+/// A collection that can be decoded once its length prefix has been read.
 #[doc(hidden)]
-pub fn encode_bounded_vec<T, W>(items: &[T], max: u16, writer: &mut W) -> Result<usize>
-where
-    T: Encode,
-    W: Write,
-{
-    if items.len() > max as usize {
-        return Err(crate::Error::LengthExceedsBound {
-            len: items.len(),
-            max,
-        });
-    }
-    let mut total = (items.len() as u16).encode(writer)?;
-    for item in items {
-        total += item.encode(writer)?;
-    }
-    Ok(total)
+pub trait DecodeItems: crate::Collection + Sized {
+    fn decode_items<R>(reader: &mut R, len: usize) -> Result<Self>
+    where
+        R: Read;
 }
 
-/// Decodes a `Vec<T>`, rejecting a length above `max` before allocating.
-/// Used by `#[bound(max)]`.
-#[doc(hidden)]
-pub fn decode_bounded_vec<T, R>(reader: &mut R, max: u16) -> Result<Vec<T>>
+impl<C, const N: usize> Encode for crate::Bounded<C, N>
 where
-    T: Decode,
-    R: Read,
+    C: Encode + crate::Collection,
 {
-    let len = u16::decode(reader)?;
-    if len > max {
-        return Err(crate::Error::LengthExceedsBound {
-            len: len as usize,
-            max,
-        });
+    fn encode<W>(&self, writer: &mut W) -> Result<usize>
+    where
+        W: Write,
+    {
+        let len = crate::Collection::len(&**self);
+        if len > N {
+            return Err(crate::Error::LengthExceedsBound { len, max: N });
+        }
+        (**self).encode(writer)
     }
-    let mut vec = Vec::with_capacity(len as usize);
-    for _ in 0..len {
-        vec.push(T::decode(reader)?);
+}
+
+impl<C, const N: usize> Decode for crate::Bounded<C, N>
+where
+    C: DecodeItems,
+{
+    fn decode<R>(reader: &mut R) -> Result<Self>
+    where
+        R: Read,
+    {
+        let len = u16::decode(reader)? as usize;
+        if len > N {
+            return Err(crate::Error::LengthExceedsBound { len, max: N });
+        }
+        Ok(Self(C::decode_items(reader, len)?))
     }
-    Ok(vec)
 }
 
 mod bool_impl {
@@ -392,21 +389,27 @@ mod string {
 
     use crate::{
         Result,
-        sync::{Decode, Encode},
+        sync::{Decode, DecodeItems, Encode},
     };
+
+    impl DecodeItems for String {
+        fn decode_items<R>(reader: &mut R, len: usize) -> Result<Self>
+        where
+            R: Read,
+        {
+            let mut bytes = vec![0u8; len];
+            reader.read_exact(&mut bytes)?;
+            Ok(String::from_utf8_lossy(&bytes).to_string())
+        }
+    }
 
     impl Decode for String {
         fn decode<R>(reader: &mut R) -> Result<Self>
         where
             R: Read,
         {
-            let mut buf = [0u8; 2];
-            reader.read_exact(&mut buf)?;
-            let str_len = u16::from_be_bytes(buf) as usize;
-            let mut bytes = vec![0u8; str_len];
-            reader.read_exact(&mut bytes)?;
-            let str = String::from_utf8_lossy(&bytes);
-            Ok(str.to_string())
+            let len = u16::decode(reader)? as usize;
+            String::decode_items(reader, len)
         }
     }
 
@@ -533,7 +536,7 @@ mod vec {
 
     use crate::{
         Result,
-        sync::{Decode, Encode},
+        sync::{Decode, DecodeItems, Encode},
     };
 
     impl<T: Encode> Encode for Vec<T> {
@@ -552,12 +555,11 @@ mod vec {
         }
     }
 
-    impl<T: Decode> Decode for Vec<T> {
-        fn decode<R>(reader: &mut R) -> Result<Self>
+    impl<T: Decode> DecodeItems for Vec<T> {
+        fn decode_items<R>(reader: &mut R, len: usize) -> Result<Self>
         where
             R: Read,
         {
-            let len = u16::decode(reader)? as usize;
             let mut vec = Vec::with_capacity(len);
             for _ in 0..len {
                 vec.push(T::decode(reader)?);
@@ -565,23 +567,164 @@ mod vec {
             Ok(vec)
         }
     }
+
+    impl<T: Decode> Decode for Vec<T> {
+        fn decode<R>(reader: &mut R) -> Result<Self>
+        where
+            R: Read,
+        {
+            let len = u16::decode(reader)? as usize;
+            Vec::decode_items(reader, len)
+        }
+    }
+}
+
+mod maps_and_sets {
+    use std::{
+        collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+        hash::{BuildHasher, Hash},
+    };
+    use std::io::{Read, Write};
+
+    use crate::{
+        Result,
+        sync::{Decode, DecodeItems, Encode},
+    };
+
+    fn prefix(len: usize) -> Result<u16> {
+        u16::try_from(len).map_err(|_| crate::Error::LengthOverflow(len))
+    }
+
+    // Entries are written back to back after a `u16` length, like `Vec<T>`.
+    // Hash-based collections are written in iteration order.
+    macro_rules! map {
+        ($t:ty, [$($g:tt)*], [$($b:tt)*]) => {
+            impl<$($g)*> Encode for $t
+            where
+                K: Encode,
+                V: Encode,
+            {
+                fn encode<W>(&self, writer: &mut W) -> Result<usize>
+                where
+                    W: Write,
+                {
+                    let mut total = prefix(self.len())?.encode(writer)?;
+                    for (key, value) in self {
+                        total += key.encode(writer)?;
+                        total += value.encode(writer)?;
+                    }
+                    Ok(total)
+                }
+            }
+
+            impl<$($g)*> DecodeItems for $t
+            where
+                K: Decode $($b)*,
+                V: Decode,
+            {
+                fn decode_items<R>(reader: &mut R, len: usize) -> Result<Self>
+                where
+                    R: Read,
+                {
+                    let mut map = <$t>::default();
+                    for _ in 0..len {
+                        let key = K::decode(reader)?;
+                        let value = V::decode(reader)?;
+                        map.insert(key, value);
+                    }
+                    Ok(map)
+                }
+            }
+
+            impl<$($g)*> Decode for $t
+            where
+                K: Decode $($b)*,
+                V: Decode,
+            {
+                fn decode<R>(reader: &mut R) -> Result<Self>
+                where
+                    R: Read,
+                {
+                    let len = u16::decode(reader)? as usize;
+                    <$t>::decode_items(reader, len)
+                }
+            }
+        };
+    }
+
+    macro_rules! set {
+        ($t:ty, [$($g:tt)*], [$($b:tt)*]) => {
+            impl<$($g)*> Encode for $t
+            where
+                T: Encode,
+            {
+                fn encode<W>(&self, writer: &mut W) -> Result<usize>
+                where
+                    W: Write,
+                {
+                    let mut total = prefix(self.len())?.encode(writer)?;
+                    for item in self {
+                        total += item.encode(writer)?;
+                    }
+                    Ok(total)
+                }
+            }
+
+            impl<$($g)*> DecodeItems for $t
+            where
+                T: Decode $($b)*,
+            {
+                fn decode_items<R>(reader: &mut R, len: usize) -> Result<Self>
+                where
+                    R: Read,
+                {
+                    let mut set = <$t>::default();
+                    for _ in 0..len {
+                        set.insert(T::decode(reader)?);
+                    }
+                    Ok(set)
+                }
+            }
+
+            impl<$($g)*> Decode for $t
+            where
+                T: Decode $($b)*,
+            {
+                fn decode<R>(reader: &mut R) -> Result<Self>
+                where
+                    R: Read,
+                {
+                    let len = u16::decode(reader)? as usize;
+                    <$t>::decode_items(reader, len)
+                }
+            }
+        };
+    }
+
+    map!(HashMap<K, V, S>, [K, V, S: BuildHasher + Default], [+ Eq + Hash]);
+    map!(BTreeMap<K, V>, [K, V], [+ Ord]);
+    set!(HashSet<T, S>, [T, S: BuildHasher + Default], [+ Eq + Hash]);
+    set!(BTreeSet<T>, [T], [+ Ord]);
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Decode, Encode};
-    use crate::Error;
+    use crate::{BoundExceeded, Bounded, Error};
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+    const MAX: usize = 2;
 
     #[derive(Debug, PartialEq, Encode, Decode)]
-    struct Bounded {
+    struct Packet {
         flag: bool,
-        #[bound(2)]
-        items: Vec<u8>,
+        items: Bounded<Vec<u8>, MAX>,
     }
 
     #[derive(Debug, PartialEq, Encode, Decode)]
-    enum BoundedEnum {
-        Batch(#[bound(1)] Vec<bool>),
+    enum Event {
+        Batch(Bounded<Vec<bool>, 1>),
+        Named { name: Bounded<String, 3> },
     }
 
     #[test]
@@ -603,50 +746,88 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn bound_within_roundtrips() {
-        let msg = Bounded {
-            flag: true,
-            items: vec![1, 2],
-        };
+    fn roundtrip<T: Encode + Decode + PartialEq + std::fmt::Debug>(value: T) -> Vec<u8> {
         let mut buf = Vec::new();
-        msg.encode(&mut buf).unwrap();
-        assert_eq!(Bounded::decode(&mut &buf[..]).unwrap(), msg);
+        value.encode(&mut buf).unwrap();
+        assert_eq!(T::decode(&mut &buf[..]).unwrap(), value);
+        buf
     }
 
     #[test]
-    fn bound_encode_over_fails() {
-        let msg = Bounded {
-            flag: false,
-            items: vec![1, 2, 3],
-        };
+    fn bounded_within_roundtrips_with_unchanged_wire_format() {
+        let items: Bounded<Vec<u8>, MAX> = vec![1, 2].try_into().unwrap();
+        let buf = roundtrip(Packet { flag: true, items });
+        assert_eq!(buf, [1, 0, 2, 1, 2]);
+    }
+
+    #[test]
+    fn bounded_encode_over_fails() {
+        // Only reachable from inside the crate, since the field is private.
+        let over = Bounded::<Vec<u8>, 2>(vec![1, 2, 3]);
         assert!(matches!(
-            msg.encode(&mut Vec::new()),
+            over.encode(&mut Vec::new()),
             Err(Error::LengthExceedsBound { len: 3, max: 2 })
         ));
     }
 
     #[test]
-    fn bound_decode_over_fails() {
-        // flag=0, len=3: rejected from the length alone, before any element is read.
+    fn bounded_decode_over_fails_before_reading_items() {
+        // flag=0, len=3: rejected from the length alone, no elements follow.
         let wire = [0u8, 0, 3];
         assert!(matches!(
-            Bounded::decode(&mut &wire[..]),
+            Packet::decode(&mut &wire[..]),
             Err(Error::LengthExceedsBound { len: 3, max: 2 })
         ));
     }
 
     #[test]
-    fn bound_on_enum_variant_field() {
-        let ev = BoundedEnum::Batch(vec![true]);
-        let mut buf = Vec::new();
-        ev.encode(&mut buf).unwrap();
-        assert_eq!(BoundedEnum::decode(&mut &buf[..]).unwrap(), ev);
-        assert!(
-            BoundedEnum::Batch(vec![true, false])
-                .encode(&mut Vec::new())
-                .is_err()
+    fn bounded_try_from_reports_limit_and_length() {
+        assert_eq!(
+            Bounded::<Vec<u8>, 2>::try_from(vec![1, 2, 3]),
+            Err(BoundExceeded { max: 2, len: 3 })
         );
+        assert_eq!(
+            Bounded::<String, 2>::try_from("abc".to_string()),
+            Err(BoundExceeded { max: 2, len: 3 })
+        );
+        let ok = Bounded::<String, 3>::try_from("abc".to_string()).unwrap();
+        assert_eq!(ok.len(), 3);
+        assert_eq!(String::from(ok), "abc");
+    }
+
+    #[test]
+    fn bounded_in_enum_option_result_and_tuple() {
+        roundtrip(Event::Batch(vec![true].try_into().unwrap()));
+        roundtrip(Event::Named {
+            name: "abc".to_string().try_into().unwrap(),
+        });
+        let v: Bounded<Vec<u8>, 2> = vec![1].try_into().unwrap();
+        roundtrip(Some(v.clone()));
+        roundtrip((v.clone(), v.clone()));
+        roundtrip(Ok::<_, Bounded<String, 1>>(v));
+        assert!(matches!(
+            Option::<Bounded<Vec<u8>, 1>>::decode(&mut &[1u8, 0, 2, 0, 0][..]),
+            Err(Error::LengthExceedsBound { len: 2, max: 1 })
+        ));
+    }
+
+    #[test]
+    fn maps_and_sets_roundtrip_bounded() {
+        roundtrip(BTreeMap::from([(1u8, 2u16), (3, 4)]));
+        roundtrip(BTreeSet::from([1u8, 2]));
+        roundtrip(HashMap::from([(1u8, true)]));
+        roundtrip(HashSet::from([7u32]));
+        let m: Bounded<BTreeMap<u8, u8>, 1> = BTreeMap::from([(1, 2)]).try_into().unwrap();
+        assert_eq!(roundtrip(m), [0, 1, 1, 2]);
+        let wire = [0u8, 2, 1, 2, 3, 4];
+        assert!(matches!(
+            Bounded::<BTreeMap<u8, u8>, 1>::decode(&mut &wire[..]),
+            Err(Error::LengthExceedsBound { len: 2, max: 1 })
+        ));
+        assert!(matches!(
+            Bounded::<HashSet<u8>, 1>::decode(&mut &wire[..]),
+            Err(Error::LengthExceedsBound { len: 2, max: 1 })
+        ));
     }
 
     #[test]

@@ -52,14 +52,117 @@ pub enum Error {
     #[error("Invalid bool '{0}'")]
     InvalidBool(u8),
 
-    /// A `Vec<T>` field marked `#[bound(max)]` had more than `max` elements,
+    /// A [`Bounded`] collection had more than `max` elements (or bytes, for a `String`),
     /// either when encoding or as the length read while decoding.
     #[error("Length '{len}' exceeds bound '{max}'")]
-    LengthExceedsBound { len: usize, max: u16 },
+    LengthExceedsBound { len: usize, max: usize },
 
     /// IO errors are returned as `Error::IO(std::io::Error)`.
     #[error("IO '{0}'")]
     IO(#[from] std::io::Error),
+}
+
+/// Returned by `Bounded::try_from` when the collection is longer than the limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("Length '{len}' exceeds bound '{max}'")]
+pub struct BoundExceeded {
+    /// The limit `N` of the [`Bounded`] type.
+    pub max: usize,
+    /// The length of the rejected collection.
+    pub len: usize,
+}
+
+/// A collection with a length that is checked against a limit.
+#[doc(hidden)]
+#[allow(clippy::len_without_is_empty)]
+pub trait Collection {
+    fn len(&self) -> usize;
+}
+
+/// A `Vec<T>`, `String`, map or set holding at most `N` elements (bytes for `String`).
+///
+/// Encoding more than `N` elements, or decoding a length above `N` (checked before
+/// allocating), returns [`Error::LengthExceedsBound`]. The wire format is the same
+/// as the underlying collection's. `N` is any `usize` const, e.g.
+/// `Bounded<Vec<u8>, MAX_TEMPLATE_LEN>`.
+///
+/// It derefs to `C`, can be built with `TryFrom<C>` and converted back with `Into<C>`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct Bounded<C, const N: usize>(C);
+
+impl<C, const N: usize> Bounded<C, N> {
+    /// Returns the underlying collection.
+    pub fn into_inner(self) -> C {
+        self.0
+    }
+}
+
+impl<C, const N: usize> std::ops::Deref for Bounded<C, N> {
+    type Target = C;
+
+    fn deref(&self) -> &C {
+        &self.0
+    }
+}
+
+macro_rules! collection {
+    ($([$($g:tt)*] $t:ty),* $(,)?) => {$(
+        impl<$($g)*> Collection for $t {
+            fn len(&self) -> usize {
+                <$t>::len(self)
+            }
+        }
+
+        impl<$($g)*, const N: usize> TryFrom<$t> for Bounded<$t, N> {
+            type Error = BoundExceeded;
+
+            fn try_from(value: $t) -> std::result::Result<Self, BoundExceeded> {
+                let len = Collection::len(&value);
+                if len > N {
+                    return Err(BoundExceeded { max: N, len });
+                }
+                Ok(Self(value))
+            }
+        }
+
+        impl<$($g)*, const N: usize> From<Bounded<$t, N>> for $t {
+            fn from(value: Bounded<$t, N>) -> Self {
+                value.0
+            }
+        }
+    )*};
+}
+
+collection! {
+    [T] Vec<T>,
+    [K, V, S] std::collections::HashMap<K, V, S>,
+    [K, V] std::collections::BTreeMap<K, V>,
+    [T, S] std::collections::HashSet<T, S>,
+    [T] std::collections::BTreeSet<T>,
+}
+
+impl Collection for String {
+    fn len(&self) -> usize {
+        String::len(self)
+    }
+}
+
+impl<const N: usize> TryFrom<String> for Bounded<String, N> {
+    type Error = BoundExceeded;
+
+    fn try_from(value: String) -> std::result::Result<Self, BoundExceeded> {
+        let len = value.len();
+        if len > N {
+            return Err(BoundExceeded { max: N, len });
+        }
+        Ok(Self(value))
+    }
+}
+
+impl<const N: usize> From<Bounded<String, N>> for String {
+    fn from(value: Bounded<String, N>) -> Self {
+        value.0
+    }
 }
 
 /// A convenience type alias for `std::result::Result<T, Error>`.
